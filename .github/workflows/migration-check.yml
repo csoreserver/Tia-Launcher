@@ -34,7 +34,7 @@ jobs:
       - name: Check out private native helper
         uses: actions/checkout@v7.0.1
         with:
-          repository: MinazukiAmane/Tia-Launcher-Helpers
+          repository: csoreserver/Tia-Launcher-Helpers
           ref: 22d18dc55a79e8c7eade156ba0b6edc28eb5cf70
           ssh-key: ${{ secrets.TIA_HELPER_SSH_KEY }}
           persist-credentials: false
