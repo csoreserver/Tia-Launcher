@@ -4,6 +4,7 @@ import { GAMES, type GameDefinition } from '../gameCatalog'
 import { userError } from '../userErrors'
 import { t } from '../i18n'
 import { migrateLegacyPreferences } from '../persistence'
+import { SpeedMeter } from '../speedMeter'
 import { useEffect, useRef, useState } from 'react'
 import { NoticesPanel, CommunityLink } from './NoticesPanel'
 import { SystemNotificationModal } from './SystemNotificationModal'
@@ -135,7 +136,7 @@ export function HomeScreen({ game = GAMES[0], onBusyChange, installDir, onNeedIn
   // Synchronous guard: React state alone cannot block same-frame duplicate clicks.
   const actionInFlightRef = useRef(false)
   const lastKnownGameVersionRef = useRef<string | null>(null)
-  const lastSampleRef = useRef<{ processed: number; time: number } | null>(null)
+  const speedMeterRef = useRef(new SpeedMeter())
 
   const pausedOperationRef = useRef<'install' | 'repair' | null>(null)
 
@@ -148,23 +149,10 @@ export function HomeScreen({ game = GAMES[0], onBusyChange, installDir, onNeedIn
 
   useEffect(() => {
     if (!progress || (progress.phase !== 'downloading' && progress.phase !== 'downloading_audio')) {
-      lastSampleRef.current = null
-      setSpeedBps(0)
+      setSpeedBps(speedMeterRef.current.clear())
       return
     }
-    const now = Date.now()
-    const last = lastSampleRef.current
-    if (last && now > last.time) {
-      const deltaBytes = progress.processed - last.processed
-      const deltaSeconds = (now - last.time) / 1000
-      if (deltaBytes >= 0 && deltaSeconds > 0.05) {
-        const instantaneous = deltaBytes / deltaSeconds
-        // Simple smoothing so the number doesn't jitter wildly between
-        // individual progress ticks.
-        setSpeedBps((prev) => (prev === 0 ? instantaneous : prev * 0.7 + instantaneous * 0.3))
-      }
-    }
-    lastSampleRef.current = { processed: progress.processed, time: now }
+    setSpeedBps(speedMeterRef.current.add(Date.now(), progress.processed))
   }, [progress])
 
   useEffect(() => {

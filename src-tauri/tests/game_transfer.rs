@@ -69,7 +69,7 @@ async fn server(honor_range: bool) -> (String, Arc<AtomicUsize>) {
 
 async fn run(url: &str, package: &Package, path: &std::path::Path) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
-    transfer::download(&client, package, path, None, &Arc::new(Control::default()), &(Arc::new(|_: &str, _: u64, _: u64| {}) as _), "downloading", 0, package.size).await
+    transfer::download(&client.into(), package, path, None, &Arc::new(Control::default()), &(Arc::new(|_: &str, _: u64, _: u64| {}) as _), "downloading", 0, package.size).await
         .map_err(|e| e.context(url.to_owned()))
 }
 
@@ -239,7 +239,7 @@ async fn fetch(url: &str, data: &[u8], path: &std::path::Path, limit: Option<u64
         }
     });
     let started = Instant::now();
-    let result = transfer::download(&reqwest::Client::new(), &package, path, limit, control, &progress, "downloading", 0, package.size).await;
+    let result = transfer::download(&reqwest::Client::new().into(), &package, path, limit, control, &progress, "downloading", 0, package.size).await;
     let progress = seen.lock().unwrap().clone();
     let phases = words.lock().unwrap().clone();
     Attempt { result, progress, phases, elapsed: started.elapsed() }
@@ -423,7 +423,7 @@ async fn a_download_that_is_read_while_it_arrives_uses_one_connection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("part");
     let package = package(server.url.clone(), &data);
-    transfer::download_in_order(&reqwest::Client::new(), &package, &path, None, &Arc::default(), &(Arc::new(|_: &str, _: u64, _: u64| {}) as _), "background", 0, package.size)
+    transfer::download_in_order(&reqwest::Client::new().into(), &package, &path, None, &Arc::default(), &(Arc::new(|_: &str, _: u64, _: u64| {}) as _), "background", 0, package.size)
         .await
         .unwrap();
     assert_eq!(*server.requests.lock().unwrap(), [(0, None)]);
@@ -534,7 +534,7 @@ async fn a_file_that_is_removed_while_it_downloads_is_fetched_again_but_not_fore
                 std::fs::remove_file(&target).unwrap();
             }
         });
-        let result = transfer::download(&reqwest::Client::new(), &package, &path, None, &Arc::default(), &progress, "downloading", 0, size).await;
+        let result = transfer::download(&reqwest::Client::new().into(), &package, &path, None, &Arc::default(), &progress, "downloading", 0, size).await;
         if removals == 1 {
             result.unwrap();
             assert!(std::fs::read(&path).unwrap() == *data);
@@ -618,7 +618,7 @@ async fn only_the_blocks_that_were_damaged_on_the_disk_are_fetched_again() {
             }
         }
     });
-    transfer::download(&reqwest::Client::new(), &package, &path, None, &Arc::default(), &progress, "downloading", 0, package.size).await.unwrap();
+    transfer::download(&reqwest::Client::new().into(), &package, &path, None, &Arc::default(), &progress, "downloading", 0, package.size).await.unwrap();
     assert!(std::fs::read(&path).unwrap() == *data);
     let mut again: Vec<_> = server.requests.lock().unwrap()[before.load(Ordering::SeqCst)..].iter().map(|r| r.0).collect();
     again.sort();
@@ -699,4 +699,180 @@ async fn blocks_without_a_hash_are_fetched_again_and_the_result_is_checked() {
     let mut first: Vec<_> = server.requests.lock().unwrap()[..4].iter().map(|r| r.0 / MIB).collect();
     first.sort();
     assert_eq!(first, [4, 8, 12, 16]);
+}
+
+struct Several {
+    result: anyhow::Result<()>,
+    /// Phase, bytes and total of every report.
+    reports: Vec<(String, u64, u64)>,
+    finished: Vec<usize>,
+}
+async fn fetch_files(url: &str, data: &[u8], count: usize, directory: &std::path::Path, limit: Option<u64>) -> Several {
+    let wanted: Vec<_> = (0..count).map(|index| (package(url.to_owned(), data), directory.join(index.to_string()))).collect();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let log = reports.clone();
+    let progress: Progress = Arc::new(move |phase: &str, done: u64, total: u64| log.lock().unwrap().push((phase.to_owned(), done, total)));
+    let mut finished = Vec::new();
+    let client = reqwest::Client::new();
+    let result = transfer::files(&client.into(), &wanted, limit, &Arc::new(Control::default()), &progress, "downloading", |index| {
+        finished.push(index);
+        Ok(())
+    })
+    .await;
+    let reports = reports.lock().unwrap().clone();
+    Several { result, reports, finished }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_arrive_together_as_one_transfer() {
+    let data = large(100_000);
+    let server = range_server(data.clone(), |_, _| Reply::Normal).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut done = fetch_files(&server.url, &data, 11, directory.path(), None).await;
+    done.result.unwrap();
+    let most = server.most_at_once.load(Ordering::SeqCst);
+    assert!((2..=8).contains(&most), "{most} at once");
+    done.finished.sort_unstable();
+    assert_eq!(done.finished, (0..11).collect::<Vec<_>>());
+    assert!(done.reports.iter().all(|(phase, _, total)| phase == "downloading" && *total == 1_100_000));
+    assert!(done.reports.windows(2).all(|pair| pair[0].1 <= pair[1].1), "the progress went back");
+    assert_eq!(done.reports.last().unwrap().1, 1_100_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_speed_limit_small_files_take_turns() {
+    let data = large(1000);
+    let server = range_server(data.clone(), |_, _| Reply::Normal).await;
+    let directory = tempfile::tempdir().unwrap();
+    fetch_files(&server.url, &data, 4, directory.path(), Some(1024 * 1024)).await.result.unwrap();
+    assert_eq!(server.most_at_once.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_file_that_reconnects_is_not_shown_while_others_arrive() {
+    let data = large(8 * 1024);
+    let server = range_server(data.clone(), |_, before| if before == 0 { Reply::Status(503) } else { Reply::Trickle }).await;
+    let directory = tempfile::tempdir().unwrap();
+    let done = fetch_files(&server.url, &data, 4, directory.path(), None).await;
+    done.result.unwrap();
+    assert!(done.reports.iter().all(|(phase, ..)| phase == "downloading"), "{:?}", done.reports);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_file_that_fails_no_other_is_started() {
+    let data = large(1000);
+    let server = range_server(data.clone(), |_, _| Reply::Status(404)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let done = fetch_files(&server.url, &data, 30, directory.path(), None).await;
+    assert!(done.result.is_err() && done.finished.is_empty());
+    let asked = server.requests.lock().unwrap().len();
+    assert!(asked <= 8 * 4 + 7, "{asked} requests");
+}
+
+struct Http2Server {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    most_at_once: Arc<AtomicUsize>,
+}
+/// Speaks only HTTP/2, without TLS. Every answer takes a moment, so that requests overlap.
+async fn http2_server(data: Arc<Vec<u8>>) -> Http2Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/part", listener.local_addr().unwrap());
+    let (connections, most_at_once, active) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (opened, most) = (connections.clone(), most_at_once.clone());
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            opened.fetch_add(1, Ordering::SeqCst);
+            let (data, most, active) = (data.clone(), most.clone(), active.clone());
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(socket).await else { return };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let (data, most, active) = (data.clone(), most.clone(), active.clone());
+                    tokio::spawn(async move {
+                        most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let range = request.headers().get("range").map(|value| value.to_str().unwrap().strip_prefix("bytes=").unwrap().to_owned());
+                        let (start, end) = range.as_deref().and_then(|range| range.split_once('-')).map_or((0, data.len() - 1), |(start, end)| {
+                            (start.parse().unwrap(), end.parse().unwrap_or(data.len() - 1))
+                        });
+                        let response = http::Response::builder()
+                            .status(if range.is_some() { 206 } else { 200 })
+                            .header("content-range", format!("bytes {start}-{end}/{}", data.len()))
+                            .header("content-length", end + 1 - start)
+                            .body(())
+                            .unwrap();
+                        let mut stream = respond.send_response(response, false).unwrap();
+                        let _ = stream.send_data(bytes::Bytes::copy_from_slice(&data[start..=end]), true);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+        }
+    });
+    Http2Server { url, connections, most_at_once }
+}
+fn lines(shared: fn() -> reqwest::ClientBuilder) -> transfer::Lines {
+    transfer::Lines::new(reqwest::Client::new(), || Ok(transfer::http2(shared()).build()?)).unwrap()
+}
+fn only_http2() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().http2_prior_knowledge()
+}
+fn quiet() -> Progress {
+    Arc::new(|_: &str, _: u64, _: u64| {})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_http2_a_large_part_takes_many_requests_and_two_connections() {
+    let data = large(140 * MIB + 12_345);
+    let server = http2_server(data.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("part");
+    let package = package(server.url.clone(), &data);
+    transfer::download(&lines(only_http2), &package, &path, None, &Arc::default(), &quiet(), "downloading", 0, package.size).await.unwrap();
+    assert!(std::fs::read(&path).unwrap() == *data);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    let most = server.most_at_once.load(Ordering::SeqCst);
+    assert!((9..=20).contains(&most), "{most} at once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_http2_more_small_files_arrive_together() {
+    let data = large(1000);
+    let server = http2_server(data.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let wanted: Vec<_> = (0..80).map(|index| (package(server.url.clone(), &data), directory.path().join(index.to_string()))).collect();
+    transfer::files(&lines(only_http2), &wanted, None, &Arc::default(), &quiet(), "downloading", |_| Ok(())).await.unwrap();
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    let most = server.most_at_once.load(Ordering::SeqCst);
+    assert!((9..=20).contains(&most), "{most} at once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_http2_never_gets_more_than_eight_connections() {
+    let data = large(70 * MIB);
+    let server = range_server(data.clone(), |_, _| Reply::Normal).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("part");
+    let lines = lines(reqwest::Client::builder);
+    let package = package(server.url.clone(), &data);
+    transfer::download(&lines, &package, &path, None, &Arc::default(), &quiet(), "downloading", 0, package.size).await.unwrap();
+    assert_eq!(server.most_at_once.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn where_http2_fails_the_download_goes_on_without_it() {
+    let data = large(20 * MIB);
+    // This server takes the start of HTTP/2 for a request without a range, and answers with something else.
+    let server = range_server(data.clone(), |_, _| Reply::Normal).await;
+    let directory = tempfile::tempdir().unwrap();
+    let lines = lines(only_http2);
+    let package = package(server.url.clone(), &data);
+    let tries = || server.requests.lock().unwrap().iter().filter(|request| request.1.is_none()).count();
+    transfer::download(&lines, &package, &directory.path().join("0"), None, &Arc::default(), &quiet(), "downloading", 0, package.size).await.unwrap();
+    assert!(std::fs::read(directory.path().join("0")).unwrap() == *data);
+    let before = tries();
+    assert!(before > 0, "HTTP/2 was not tried");
+    transfer::download(&lines, &package, &directory.path().join("1"), None, &Arc::default(), &quiet(), "downloading", 0, package.size).await.unwrap();
+    assert_eq!(tries(), before, "HTTP/2 was tried again");
 }

@@ -31,6 +31,22 @@ pub struct Engine {
     pub(crate) patch_worker: Option<PathBuf>,
     pub runtime_checked: Mutex<HashMap<PathBuf, String>>,
 }
+/// A client for addresses anyone may load.
+fn public() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .user_agent("Tia-Launcher/2")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if transfer::validate_url(attempt.url().as_str()).is_err() {
+                attempt.stop()
+            } else if attempt.previous().len() >= 10 {
+                attempt.error("Too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+}
 impl Engine {
     pub fn new(store: Arc<Mutex<Store>>, api: String, resources: PathBuf) -> Result<Arc<Self>> {
         let mut engine = Self::with_keys(store, api, resources, manifest::pinned_keys()?)?;
@@ -56,21 +72,7 @@ impl Engine {
             store,
             control: Arc::new(Control::default()),
             api,
-            client: reqwest::Client::builder()
-                .http1_only() // See transfer::CONNECTIONS.
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(Duration::from_secs(30))
-                .user_agent("Tia-Launcher/2")
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if transfer::validate_url(attempt.url().as_str()).is_err() {
-                        attempt.stop()
-                    } else if attempt.previous().len() >= 10 {
-                        attempt.error("Too many redirects")
-                    } else {
-                        attempt.follow()
-                    }
-                }))
-                .build()?,
+            client: public().http1_only().build()?,
             keys,
             recent: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
@@ -78,6 +80,13 @@ impl Engine {
             patch_worker: None,
             runtime_checked: Mutex::new(HashMap::new()),
         }))
+    }
+    pub(super) fn package_lines(&self, packages: &[Package]) -> Result<transfer::Lines> {
+        let plain = self.client.clone();
+        if !packages.iter().all(|package| package.url.starts_with("https://")) {
+            return Ok(plain.into());
+        }
+        transfer::Lines::new(plain, || Ok(transfer::http2(public()).build()?))
     }
     pub fn record(&self, message: &str) {
         let directory = self.store.lock().unwrap().directory.join("logs");
@@ -583,7 +592,7 @@ impl Engine {
         let parts_root = paths::within(root, ".csore_download_tmp/parts")?;
         if !resumed {
             let parts = transfer::parts(
-                &self.client,
+                &self.package_lines(&version.game_pkgs)?,
                 &version.game_pkgs,
                 &parts_root,
                 self.limit(),
@@ -610,7 +619,7 @@ impl Engine {
         }
         if !version.audio_pkgs.is_empty() {
             let parts = transfer::parts(
-                &self.client,
+                &self.package_lines(&version.audio_pkgs)?,
                 &version.audio_pkgs,
                 &parts_root,
                 self.limit(),
@@ -635,7 +644,7 @@ impl Engine {
     ) -> Result<()> {
         let parts_root = paths::within(root, ".csore_download_tmp/parts")?;
         let parts = transfer::parts(
-            &self.client,
+            &self.package_lines(packages)?,
             packages,
             &parts_root,
             self.limit(),
@@ -692,13 +701,13 @@ impl Engine {
             .iter()
             .filter(|f| damaged.contains(&f.path))
             .collect();
-        let total = files.iter().map(|f| f.size).sum();
-        let mut completed = 0u64;
+        if files.is_empty() {
+            return Ok(());
+        }
         let staging = paths::within(root, ".csore_download_tmp/repair")?;
         paths::ensure_directory(&staging)?;
-        let mut cache = Cache::new();
-        for file in files {
-            self.control.check()?;
+        let mut wanted = Vec::with_capacity(files.len());
+        for file in &files {
             let url = file
                 .url
                 .clone()
@@ -714,22 +723,17 @@ impl Engine {
                 size: file.size,
                 decompressed_size: 0,
             };
-            transfer::download(
-                &self.client,
-                &package,
-                &staged,
-                self.limit(),
-                &self.control,
-                &progress,
-                "downloading",
-                completed,
-                total,
-            )
-            .await?;
+            wanted.push((package, staged));
+        }
+        let packages: Vec<_> = wanted.iter().map(|(package, _)| package.clone()).collect();
+        let lines = self.package_lines(&packages)?;
+        let mut cache = Cache::new();
+        transfer::files(&lines, &wanted, self.limit(), &self.control, &progress, "downloading", |index| {
+            let file = files[index];
             let destination = paths::within(root, &file.path)?;
             paths::ensure_directory(destination.parent().unwrap())?;
             paths::within(root, &file.path)?;
-            paths::replace(&staged, &destination)?;
+            paths::replace(&wanted[index].1, &destination)?;
             cache.insert(
                 file.path.clone(),
                 verify::Cached {
@@ -737,8 +741,9 @@ impl Engine {
                     stamp: verify::stamp(&destination)?,
                 },
             );
-            completed += file.size;
-        }
+            Ok(())
+        })
+        .await?;
         self.save_cache(root, cache)?;
         Ok(())
     }

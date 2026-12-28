@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,17 +17,74 @@ use tokio::{
 };
 
 /// One connection to the game servers often gets only a fraction of the player's line, so large files are fetched in
-/// blocks over several. This needs HTTP/1.1: with HTTP/2 the requests would share one connection again.
+/// blocks over several. With HTTP/1.1 each connection carries one request at a time.
 const CONNECTIONS: usize = 8;
+/// How many HTTP/2 connections there are, and how many requests they carry together. A request does not wait for
+/// the one before it, so these few are faster than `CONNECTIONS`, most of all with small files.
+const SHARED: usize = 2;
+const STREAMS: usize = 20;
 const BLOCK: u64 = 4 * 1024 * 1024;
 /// How far a block may be ahead of the end of the file, which is also what may wait in memory.
 const WINDOW: u64 = 16 * BLOCK;
+const SHARED_WINDOW: u64 = 24 * BLOCK;
 /// The block that everything waits for is requested a second time after this long.
 const SLOW_BLOCK: Duration = Duration::from_secs(5);
 /// How long a download waits for a lost internet connection, long enough to restart a router.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// The same before anything has arrived, when a firewall or a wrong clock is as likely and waiting does not help.
 const FIRST_PATIENCE: Duration = Duration::from_secs(30);
+/// The connections of one operation.
+#[derive(Clone)]
+pub struct Lines {
+    plain: reqwest::Client,
+    shared: Vec<reqwest::Client>,
+    seen: Arc<Seen>,
+}
+#[derive(Default)]
+struct Seen {
+    next: AtomicUsize,
+    /// The server answered over HTTP/2. Until then there may be one connection per request.
+    multiplexed: AtomicBool,
+    /// HTTP/2 failed where HTTP/1.1 did not, as behind some proxies.
+    broken: AtomicBool,
+}
+impl From<reqwest::Client> for Lines {
+    /// HTTP/1.1 only.
+    fn from(plain: reqwest::Client) -> Self {
+        Self { plain, shared: Vec::new(), seen: Arc::default() }
+    }
+}
+impl Lines {
+    /// `shared` makes a client that may use HTTP/2; each one has a connection of its own.
+    pub fn new(plain: reqwest::Client, shared: impl Fn() -> Result<reqwest::Client>) -> Result<Self> {
+        Ok(Self { shared: (0..SHARED).map(|_| shared()).collect::<Result<_>>()?, ..plain.into() })
+    }
+    fn pick(&self, plain: bool) -> &reqwest::Client {
+        if plain || self.shared.is_empty() || self.seen.broken.load(Ordering::Relaxed) {
+            return &self.plain;
+        }
+        &self.shared[self.seen.next.fetch_add(1, Ordering::Relaxed) % self.shared.len()]
+    }
+    async fn send(&self, plain: bool, request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        let response = request(self.pick(plain)).send().await?;
+        if response.version() == reqwest::Version::HTTP_2 {
+            self.seen.multiplexed.store(true, Ordering::Relaxed);
+        }
+        Ok(response)
+    }
+    fn multiplexed(&self, plain: bool) -> bool {
+        !plain && self.seen.multiplexed.load(Ordering::Relaxed) && !self.seen.broken.load(Ordering::Relaxed)
+    }
+}
+/// What a client for `Lines::new` needs besides its usual settings.
+pub fn http2(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    client
+        .http2_initial_stream_window_size(BLOCK as u32)
+        .http2_initial_connection_window_size(32 * 1024 * 1024)
+        // Without this, requests keep going into a connection that died with the player's network.
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+}
 pub fn validate_url(text: &str) -> Result<url::Url> {
     let url = url::Url::parse(text)?;
     if url.scheme() != "https"
@@ -111,7 +168,7 @@ async fn length(path: &Path) -> u64 {
 /// Downloads to `path`, continuing what is already there. The file only ever grows at its end, so its length is
 /// always how much of the download is done.
 pub async fn download(
-    client: &reqwest::Client,
+    lines: &Lines,
     part: &Package,
     path: &Path,
     limit: Option<u64>,
@@ -121,7 +178,7 @@ pub async fn download(
     base: u64,
     total: u64,
 ) -> Result<()> {
-    attempts(client, part, path, limit, control, progress, phase, base, total, connections(limit), FIRST_PATIENCE).await
+    attempts(lines, part, path, limit, control, progress, phase, base, total, connections(limit), FIRST_PATIENCE).await
 }
 fn connections(limit: Option<u64>) -> usize {
     // Below this much per connection a limit gains nothing from another one.
@@ -129,7 +186,7 @@ fn connections(limit: Option<u64>) -> usize {
 }
 /// Like `download`, over one connection and without waiting for the internet: for a file that is read while it arrives.
 pub async fn download_in_order(
-    client: &reqwest::Client,
+    lines: &Lines,
     part: &Package,
     path: &Path,
     limit: Option<u64>,
@@ -139,10 +196,10 @@ pub async fn download_in_order(
     base: u64,
     total: u64,
 ) -> Result<()> {
-    attempts(client, part, path, limit, control, progress, phase, base, total, 1, Duration::ZERO).await
+    attempts(lines, part, path, limit, control, progress, phase, base, total, 1, Duration::ZERO).await
 }
 async fn attempts(
-    client: &reqwest::Client,
+    lines: &Lines,
     part: &Package,
     path: &Path,
     limit: Option<u64>,
@@ -164,18 +221,25 @@ async fn attempts(
     loop {
         control.check()?;
         let before = length(path).await;
-        // After two failures the download goes on plainly, in case the server objects to several connections.
+        // HTTP/2 and HTTP/1.1 take turns until something arrives. After two failures the download goes on plainly, in
+        // case the server objects to several connections.
+        let plain = attempt % 2 == 1;
         let mut result = if connections > 1 && objections < 2 {
-            download_blocks(client, part, path, limit, control, progress, phase, base, total, connections).await
+            download_blocks(lines, part, path, limit, control, progress, phase, base, total, connections, plain).await
         } else {
-            download_once(client, part, path, limit, control, progress, phase, base, total).await
+            download_once(lines, part, path, limit, control, progress, phase, base, total, true).await
         };
         if connections > 1 && result.as_ref().is_err_and(|error| error.is::<RangeIgnored>()) {
             connections = 1;
-            result = download_once(client, part, path, limit, control, progress, phase, base, total).await;
+            result = download_once(lines, part, path, limit, control, progress, phase, base, total, true).await;
         }
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if plain && objections > 0 {
+                    lines.seen.broken.store(true, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
             Err(error) if error.is::<Paused>() => return Err(error),
             Err(error) => {
                 if length(path).await > before {
@@ -269,8 +333,8 @@ fn trim_lost_tail(path: &Path, length: u64) -> Result<u64> {
 async fn correct(part: &Package, path: &Path) -> Result<bool> {
     Ok(checked_md5(path.to_path_buf()).await?.eq_ignore_ascii_case(&part.md5))
 }
-async fn verify_download(client: &reqwest::Client, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<()> {
-    if correct(part, path).await? || (mend(client, part, path, control, connections).await? && correct(part, path).await?) {
+async fn verify_download(lines: &Lines, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<()> {
+    if correct(part, path).await? || (mend(lines, part, path, control, connections).await? && correct(part, path).await?) {
         let _ = tokio::fs::remove_file(ledger_path(path)).await;
         return Ok(());
     }
@@ -370,14 +434,14 @@ fn damaged_ranges(path: &Path, size: u64) -> Result<Vec<(u64, u64)>> {
     Ok(ranges)
 }
 /// Downloads only what was damaged after it arrived. False when that is not known or everything is.
-async fn mend(client: &reqwest::Client, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<bool> {
+async fn mend(lines: &Lines, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<bool> {
     use tokio::io::AsyncSeekExt;
     let (file, size) = (path.to_path_buf(), part.size);
     let ranges = tokio::task::spawn_blocking(move || damaged_ranges(&file, size)).await??;
     if ranges.is_empty() || ranges == [(0, size)] {
         return Ok(false);
     }
-    let blocks = Blocks::new(client, part, None);
+    let blocks = Blocks::new(lines, part, None, true);
     let pieces = ranges.into_iter().flat_map(|(start, end)| {
         (start..end).step_by(BLOCK as usize).map(move |start| (start, BLOCK.min(end - start)))
     });
@@ -430,16 +494,18 @@ impl Pace {
     }
 }
 struct Blocks {
-    client: reqwest::Client,
+    lines: Lines,
+    plain: bool,
     url: String,
     size: u64,
     pace: Pace,
     received: Arc<AtomicU64>,
 }
 impl Blocks {
-    fn new(client: &reqwest::Client, part: &Package, limit: Option<u64>) -> Self {
+    fn new(lines: &Lines, part: &Package, limit: Option<u64>, plain: bool) -> Self {
         Self {
-            client: client.clone(),
+            lines: lines.clone(),
+            plain,
             url: part.url.clone(),
             size: part.size,
             pace: Pace { limit, started: Instant::now(), bytes: AtomicU64::new(0) },
@@ -462,11 +528,8 @@ impl Blocks {
     async fn fetch_once(&self, start: u64, length: u64) -> Result<(Vec<u8>, Received)> {
         let range = format!("{start}-{}", start + length - 1);
         let response = self
-            .client
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={range}"))
-            .send()
+            .lines
+            .send(self.plain, |client| client.get(&self.url).header("Accept-Encoding", "identity").header("Range", format!("bytes={range}")))
             .await?;
         validate_url(response.url().as_str())?;
         let status = response.status();
@@ -509,7 +572,7 @@ struct Running {
     requests: Vec<AbortHandle>,
 }
 async fn download_blocks(
-    client: &reqwest::Client,
+    lines: &Lines,
     part: &Package,
     path: &Path,
     limit: Option<u64>,
@@ -519,15 +582,16 @@ async fn download_blocks(
     base: u64,
     total: u64,
     connections: usize,
+    plain: bool,
 ) -> Result<()> {
     if part.size < 2 * BLOCK {
-        return download_once(client, part, path, limit, control, progress, phase, base, total).await;
+        return download_once(lines, part, path, limit, control, progress, phase, base, total, plain).await;
     }
     let mut written = resume_offset(part, path).await?;
     super::space::ensure_available(path, part.size - written)?;
     let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?;
     let mut ledger = Ledger::open(path, written);
-    let blocks = Arc::new(Blocks::new(client, part, limit));
+    let blocks = Arc::new(Blocks::new(lines, part, limit, plain));
     // Dropping the set, on a pause or an error, ends every request.
     let mut requests = JoinSet::new();
     let mut running: HashMap<u64, Running> = HashMap::new();
@@ -542,12 +606,13 @@ async fn download_blocks(
             let blocks = blocks.clone();
             requests.spawn(async move { (start, blocks.fetch(start, blocks.length(start)).await) })
         };
-        while requests.len() < connections && next < part.size && next < written + WINDOW {
+        let (at_once, window) = if limit.is_none_or(|n| n == 0) && lines.multiplexed(plain) { (STREAMS, SHARED_WINDOW) } else { (connections, WINDOW) };
+        while requests.len() < at_once && next < part.size && next < written + window {
             let handle = request(&mut requests, next);
             running.insert(next, Running { since: Instant::now(), left: 1, requests: vec![handle] });
             next += blocks.length(next);
         }
-        if requests.len() < connections && limit.is_none_or(|n| n == 0) {
+        if requests.len() < at_once && limit.is_none_or(|n| n == 0) {
             if let Some(first) = running.get_mut(&written) {
                 if first.requests.len() == 1 && first.since.elapsed() > SLOW_BLOCK {
                     first.requests.push(request(&mut requests, written));
@@ -598,10 +663,10 @@ async fn download_blocks(
     }
     drop((file, ledger));
     progress(phase, base + part.size, total);
-    verify_download(client, part, path, control, connections).await
+    verify_download(lines, part, path, control, connections).await
 }
 async fn download_once(
-    client: &reqwest::Client,
+    lines: &Lines,
     part: &Package,
     path: &Path,
     limit: Option<u64>,
@@ -610,6 +675,7 @@ async fn download_once(
     phase: &str,
     base: u64,
     total: u64,
+    plain: bool,
 ) -> Result<()> {
     if part.size == 0 {
         if !part
@@ -629,14 +695,14 @@ async fn download_once(
     let mut offset = resume_offset(part, path).await?;
     if offset == part.size {
         progress(phase, base + part.size, total);
-        return verify_download(client, part, path, control, 1).await;
+        return verify_download(lines, part, path, control, 1).await;
     }
     super::space::ensure_available(path, part.size.saturating_sub(offset))?;
-    let mut request = client.get(&part.url).header("Accept-Encoding", "identity");
-    if offset > 0 {
-        request = request.header("Range", format!("bytes={offset}-"));
-    }
-    let response = tokio::select! {_=control.cancelled()=>return Err(Paused.into()),response=request.send()=>response?};
+    let request = lines.send(plain, |client| {
+        let request = client.get(&part.url).header("Accept-Encoding", "identity");
+        if offset > 0 { request.header("Range", format!("bytes={offset}-")) } else { request }
+    });
+    let response = tokio::select! {_=control.cancelled()=>return Err(Paused.into()),response=request=>response?};
     validate_url(response.url().as_str())?;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         let value = response
@@ -680,6 +746,7 @@ async fn download_once(
     let mut ledger = Ledger::open(path, offset);
     let started = Instant::now();
     let initial = offset;
+    let mut shown: Option<Instant> = None;
     let mut stream = response.bytes_stream();
     loop {
         let chunk = tokio::select! {_=control.cancelled()=>{file.flush().await?;return Err(Paused.into())},next=tokio::time::timeout(Duration::from_secs(30),stream.next())=>next.map_err(|_| Interrupted("The download stopped responding.".into()))?};
@@ -693,7 +760,11 @@ async fn download_once(
         }
         file.write_all(&chunk).await?;
         ledger.add(&chunk);
-        progress(phase, base + offset, total);
+        // Chunks come far faster than anyone can read, and each report is drawn.
+        if offset == part.size || shown.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            shown = Some(Instant::now());
+            progress(phase, base + offset, total);
+        }
         if let Some(limit) = limit.filter(|n| *n > 0) {
             let expected = Duration::from_secs_f64((offset - initial) as f64 / limit as f64);
             if let Some(wait) = expected.checked_sub(started.elapsed()) {
@@ -706,10 +777,91 @@ async fn download_once(
     if offset != part.size {
         return Err(Interrupted("The download ended before the file was complete.".into()).into())
     }
-    verify_download(client, part, path, control, 1).await
+    verify_download(lines, part, path, control, 1).await
+}
+/// What several downloads that run at once have done together, reported as one.
+struct Together {
+    files: std::sync::Mutex<Vec<Share>>,
+    total: u64,
+    progress: Progress,
+}
+#[derive(Clone, Copy, Default)]
+struct Share {
+    bytes: u64,
+    running: bool,
+    waiting: bool,
+}
+impl Together {
+    fn change(&self, index: usize, change: impl FnOnce(&mut Share)) -> (bool, u64) {
+        let mut files = self.files.lock().unwrap();
+        change(&mut files[index]);
+        // One file that lost its connection is no news while others still arrive.
+        let mut running = files.iter().filter(|file| file.running).peekable();
+        let waiting = running.peek().is_some() && running.all(|file| file.waiting);
+        (waiting, files.iter().map(|file| file.bytes).sum())
+    }
+}
+/// Downloads separate files as one transfer. Small ones arrive several at a time, because one after another most of the
+/// time goes into asking for the next one. Large ones already use every connection. `finished` gets the index of each
+/// complete file. After an error nothing new starts, but what is running still ends, so no write is left behind.
+pub async fn files(
+    lines: &Lines,
+    wanted: &[(Package, PathBuf)],
+    limit: Option<u64>,
+    control: &Arc<Control>,
+    progress: &Progress,
+    phase: &str,
+    mut finished: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let total = wanted.iter().try_fold(0u64, |n, (file, _)| n.checked_add(file.size)).context("Package size overflow")?;
+    let together = Arc::new(Together { files: std::sync::Mutex::new(vec![Share::default(); wanted.len()]), total, progress: progress.clone() });
+    let (small, large): (Vec<usize>, Vec<usize>) = (0..wanted.len()).partition(|index| wanted[*index].0.size < 2 * BLOCK);
+    // The speed limit counts per file, so with one they take turns.
+    let limited = limit.is_some_and(|n| n > 0);
+    let failed = AtomicBool::new(false);
+    let mut failure = None;
+    let one = |index: usize| {
+        let (together, failed) = (together.clone(), &failed);
+        async move {
+            if failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (file, path) = &wanted[index];
+            together.change(index, |share| share.running = true);
+            let own: Progress = {
+                let (together, phase) = (together.clone(), phase.to_owned());
+                Arc::new(move |now, bytes, _| {
+                    let waits = now == "reconnecting";
+                    let (waiting, done) = together.change(index, |share| (share.bytes, share.waiting) = (bytes, waits));
+                    (together.progress)(if waiting { "reconnecting" } else { &phase }, done, together.total)
+                })
+            };
+            let result = download(lines, file, path, limit, control, &own, phase, 0, file.size).await;
+            together.change(index, |share| share.running = false);
+            Some((index, result))
+        }
+    };
+    for (group, alone) in [(small, limited), (large, true)] {
+        let mut group = group.into_iter();
+        let mut arriving = futures_util::stream::FuturesUnordered::new();
+        loop {
+            let at_once = if alone { 1 } else if lines.multiplexed(false) { STREAMS } else { CONNECTIONS };
+            while arriving.len() < at_once {
+                let Some(index) = group.next() else { break };
+                arriving.push(one(index));
+            }
+            let Some(done) = arriving.next().await else { break };
+            let Some((index, result)) = done else { continue };
+            if let Err(error) = result.and_then(|()| finished(index)) {
+                failed.store(true, Ordering::Relaxed);
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 pub async fn parts(
-    client: &reqwest::Client,
+    lines: &Lines,
     packages: &[Package],
     directory: &Path,
     limit: Option<u64>,
@@ -733,7 +885,7 @@ pub async fn parts(
             bail!("Invalid package hash.")
         }
         attempts(
-            client, part, &path, limit, control, progress, phase, base, total, connections(limit),
+            lines, part, &path, limit, control, progress, phase, base, total, connections(limit),
             // Between two parts the connection is known to work.
             if base > 0 { PATIENCE } else { FIRST_PATIENCE },
         )

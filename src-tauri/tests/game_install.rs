@@ -656,3 +656,93 @@ async fn minimum_launcher_is_enforced_by_backend_and_retained_when_api_goes_down
     );
     assert!(!root.join("Bin").exists());
 }
+
+fn publish_manifest(server: &Server, key: &SigningKey, manifest: serde_json::Value) {
+    let body = serde_json::to_vec(&manifest).unwrap();
+    let mut message = b"Tia version manifest v1\0csore_global\0".to_vec();
+    message.extend(&body);
+    let headers = format!(
+        "X-Tia-Manifest-Key: test-key\r\nX-Tia-Manifest-Game: csore_global\r\nX-Tia-Manifest-Signature: {}\r\n",
+        STANDARD.encode(key.sign(&message).to_bytes())
+    );
+    server.put("/manifest", body, headers);
+}
+
+/// Serves `/file-N`, each request on its own thread and only after a moment, and counts how many wait at the same time.
+fn slow_files(bodies: Vec<Vec<u8>>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::AtomicUsize;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (active, most, bodies) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(bodies));
+    let seen = most.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, active, most, bodies) = (stream.unwrap(), active.clone(), most.clone(), bodies.clone());
+            thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    request.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let body = &bodies[text.split_whitespace().nth(1).unwrap().strip_prefix("/file-").unwrap().parse::<usize>().unwrap()];
+                most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(150));
+                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            });
+        }
+    });
+    (base, seen)
+}
+
+// A repair is often many small files. Fetched one after another, most of the time passed without any download.
+#[tokio::test]
+async fn the_files_of_a_repair_are_downloaded_together() {
+    let server = Server::start();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Game");
+    std::fs::create_dir(&root).unwrap();
+    let bodies: Vec<Vec<u8>> = (0..11).map(|n| format!("contents of file {n}").into_bytes()).collect();
+    let (files_base, most) = slow_files(bodies.clone());
+    let client = b"first-party test client";
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    archive.start_file("Bin/client.exe", zip::write::SimpleFileOptions::default()).unwrap();
+    archive.write_all(client).unwrap();
+    let bytes = archive.finish().unwrap().into_inner();
+    server.put("/part0", bytes.clone(), String::new());
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let public = PublicKey { id: "test-key".into(), public_key: key.verifying_key().to_public_key_pem(Default::default()).unwrap() };
+    let mut files = vec![json!({"path":"Bin/client.exe","size":client.len(),"md5":hash(client),"url":format!("{}/part0",server.base)})];
+    publish_manifest(&server, &key, json!({"version":"1.0","repair_supported":true,"files":files.clone()}));
+    let parts = vec![json!({"url":format!("{}/part0",server.base),"md5":hash(&bytes),"size":bytes.len().to_string()})];
+    let info = json!({"retcode":0,"data":{"game_packages":[{"game":{"biz":"csore_global"},"main":{"major":{"version":"1.0","game_pkgs":parts,"res_list_url":format!("{}/manifest",server.base)}}}]}});
+    server.put("/api/launcher_info", serde_json::to_vec(&info).unwrap(), String::new());
+    let store = Arc::new(Mutex::new(Store::open(&directory.path().join("profile"), &[42; 32]).unwrap()));
+    let mut engine = Engine::with_keys(store, server.base.clone(), directory.path().join("resources"), vec![public]).unwrap();
+    Arc::get_mut(&mut engine).unwrap().client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let game = Definition { biz: "csore_global".into(), executable: "Bin/client.exe".into(), install_folder: "Tia-CSORSE".into() };
+    engine.update(&root, &game, Arc::new(|_: &str, _: u64, _: u64| {})).await.unwrap();
+
+    for (n, body) in bodies.iter().enumerate() {
+        files.push(json!({"path":format!("Data/{n}.pak"),"size":body.len(),"md5":hash(body),"url":format!("{files_base}/file-{n}")}));
+    }
+    publish_manifest(&server, &key, json!({"version":"1.0","repair_supported":true,"files":files}));
+    let total: u64 = bodies.iter().map(|body| body.len() as u64).sum();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let log = reports.clone();
+    engine.repair(&root, &game, Arc::new(move |phase: &str, done: u64, total: u64| log.lock().unwrap().push((phase.to_owned(), done, total)))).await.unwrap();
+    for (n, body) in bodies.iter().enumerate() {
+        assert_eq!(&std::fs::read(root.join(format!("Data/{n}.pak"))).unwrap(), body);
+    }
+    let reports = reports.lock().unwrap();
+    assert!(reports.iter().all(|(phase, _, all)| phase == "downloading" && *all == total), "{reports:?}");
+    assert!(reports.windows(2).all(|pair| pair[0].1 <= pair[1].1), "{reports:?}");
+    assert_eq!(reports.last().unwrap().1, total);
+    let most = most.load(Ordering::SeqCst);
+    assert!((2..=8).contains(&most), "{most} files at once");
+}

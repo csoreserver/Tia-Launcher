@@ -127,7 +127,7 @@ impl Engine {
                 bail!("The predownload manifest version is inconsistent.")
             }
             transfer::parts(
-                &self.client,
+                &self.package_lines(&packages)?,
                 &packages,
                 &paths::within(root, ".csore_download_tmp/parts")?,
                 self.limit(),
