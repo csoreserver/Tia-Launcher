@@ -1,8 +1,15 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+/// The nearest folder that exists at or above `path`. The free-space query needs a folder: Windows' GetDiskFreeSpaceExW
+/// fails with ERROR_DIRECTORY (os error 267, "The directory name is invalid") for the path of an existing file, which
+/// is what a half-downloaded part is after a pause, so a resume used to fail before downloading a byte.
+pub fn volume_directory(path: &Path) -> Result<&Path> {
+    path.ancestors().find(|p| p.is_dir()).context("The installation drive is unavailable")
+}
+
 pub fn available(path: &Path) -> Result<u64> {
-    let path = path.ancestors().find(|p| p.exists()).context("The installation drive is unavailable")?;
+    let path = volume_directory(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

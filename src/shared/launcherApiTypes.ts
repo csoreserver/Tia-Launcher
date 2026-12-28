@@ -116,6 +116,7 @@ export interface SikarugirStatus {
 export interface ProgressUpdate {
   phase:
     | 'downloading'
+    | 'reconnecting'
     | 'assembling'
     | 'applying_patch'
     | 'extracting'

@@ -86,6 +86,7 @@ function formatEta(seconds: number): string {
 const PHASE_LABEL: Record<string, string> = {
   downloading: 'Downloading',
   downloading_audio: 'Downloading voice pack',
+  reconnecting: 'Reconnecting…',
   assembling: 'Preparing files',
   assembling_audio: 'Preparing voice pack',
   extracting: 'Extracting',
@@ -409,7 +410,8 @@ export function HomeScreen({ game = GAMES[0], onBusyChange, installDir, onNeedIn
     setTimeout(() => setToast(null), 3000)
   }
 
-  const isDownloadingPhase = progress?.phase === 'downloading' || progress?.phase === 'downloading_audio'
+  const isReconnecting = progress?.phase === 'reconnecting'
+  const isDownloadingPhase = progress?.phase === 'downloading' || progress?.phase === 'downloading_audio' || isReconnecting
   const isAssemblingPhase = progress?.phase === 'assembling' || progress?.phase === 'assembling_audio'
   const isExtractingPhase = progress?.phase === 'extracting' || progress?.phase === 'extracting_audio'
   const hasRealTotal = isDownloadingPhase || isAssemblingPhase || isExtractingPhase
@@ -420,7 +422,7 @@ export function HomeScreen({ game = GAMES[0], onBusyChange, installDir, onNeedIn
     needs_repair: t("Verify / Repair"),
     up_to_date: t("Play"),
     apply_patch: t("Update"),
-    working: t("Downloading"),
+    working: t(isReconnecting ? "Reconnecting…" : "Downloading"),
     paused: t("Paused"),
     error: t("Retry")
   }
@@ -491,7 +493,7 @@ export function HomeScreen({ game = GAMES[0], onBusyChange, installDir, onNeedIn
           <p className="text-xs text-white/60">{t('Download the next update now. Your installed game stays unchanged.')}</p>
           {predownload.launcherUpdateRequired && <p className="text-xs text-white/60">{t(minimumLauncher ? 'Update the launcher to continue.' : 'Update the launcher to pre-download. You can still play the current version.')} ({predownload.requiredClientVersion}+)</p>}
           {!predownloading && (predownload.cachedBytes ?? 0) > 0 && <p className="text-xs text-white/60">{t('Saved on disk')}: {formatBytes(predownload.cachedBytes ?? 0)} / {formatBytes(predownload.totalBytes)}</p>}
-          {predownloading && progress && <p role="status">{formatBytes(progress.processed)} / {formatBytes(progress.total)} · {formatBytes(speedBps)}/s</p>}
+          {predownloading && progress && <p role="status">{formatBytes(progress.processed)} / {formatBytes(progress.total)} · {isReconnecting ? t("Reconnecting…") : `${formatBytes(speedBps)}/s`}</p>}
           <button type="button" disabled={(predownload.ready && !predownload.launcherUpdateRequired) || (!predownloading && (operationBusy || verifying || repairing || state === 'working'))}
             onClick={() => { if (predownload.launcherUpdateRequired) void window.csore.checkForUpdate().catch(error => setErrorMessage(userError(error, 'update'))); else if (predownloading) void window.csore.pauseInstallOrUpdate().catch(error => setErrorMessage(userError(error, 'install'))); else void runPredownload() }}>
             {t(predownload.launcherUpdateRequired ? 'Check for updates' : predownload.ready ? 'Pre-download ready' : predownloading ? 'Pause pre-download' : (predownloadPaused || (predownload.cachedBytes ?? 0) > 0) ? 'Resume pre-download' : 'Pre-download')}

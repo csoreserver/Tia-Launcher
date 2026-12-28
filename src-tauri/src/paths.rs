@@ -142,11 +142,12 @@ pub fn check_game_write_access(root: &Path) -> Result<()> {
 }
 
 pub fn replace(source: &Path, target: &Path) -> Result<()> {
-    for attempt in 0..6 {
+    // About six seconds, because an antivirus scans new files and holds large ones that long.
+    for attempt in 0..8 {
         match std::fs::rename(source, target) {
             Ok(()) => return Ok(()),
             Err(error) => {
-                if attempt == 5 || !matches!(error.raw_os_error(), Some(5 | 13 | 16 | 32 | 33)) {
+                if attempt == 7 || !matches!(error.raw_os_error(), Some(5 | 13 | 16 | 32 | 33)) {
                     return Err(error.into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50 << attempt));

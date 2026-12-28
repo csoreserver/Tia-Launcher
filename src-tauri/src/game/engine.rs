@@ -57,6 +57,7 @@ impl Engine {
             control: Arc::new(Control::default()),
             api,
             client: reqwest::Client::builder()
+                .http1_only() // See transfer::CONNECTIONS.
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(30))
                 .user_agent("Tia-Launcher/2")

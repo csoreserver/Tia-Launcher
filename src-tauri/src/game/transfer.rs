@@ -3,11 +3,31 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
 use std::{
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{
+    io::AsyncWriteExt,
+    task::{AbortHandle, JoinSet},
+};
+
+/// One connection to the game servers often gets only a fraction of the player's line, so large files are fetched in
+/// blocks over several. This needs HTTP/1.1: with HTTP/2 the requests would share one connection again.
+const CONNECTIONS: usize = 8;
+const BLOCK: u64 = 4 * 1024 * 1024;
+/// How far a block may be ahead of the end of the file, which is also what may wait in memory.
+const WINDOW: u64 = 16 * BLOCK;
+/// The block that everything waits for is requested a second time after this long.
+const SLOW_BLOCK: Duration = Duration::from_secs(5);
+/// How long a download waits for a lost internet connection, long enough to restart a router.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// The same before anything has arrived, when a firewall or a wrong clock is as likely and waiting does not help.
+const FIRST_PATIENCE: Duration = Duration::from_secs(30);
 pub fn validate_url(text: &str) -> Result<url::Url> {
     let url = url::Url::parse(text)?;
     if url.scheme() != "https"
@@ -53,6 +73,43 @@ pub async fn bounded_body(response: reqwest::Response, cap: usize) -> Result<Vec
     }
     Ok(body)
 }
+/// The server (or a proxy on the way) answered a Range request with the whole file.
+#[derive(Debug)]
+struct RangeIgnored(u16);
+impl std::fmt::Display for RangeIgnored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The server ignored the resume request (HTTP {}), so the partial download was kept.", self.0)
+    }
+}
+impl std::error::Error for RangeIgnored {}
+/// The connection or the service is gone for now; waiting may help.
+#[derive(Debug)]
+struct Interrupted(String);
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Interrupted {}
+/// The complete file does not have the expected content.
+#[derive(Debug)]
+struct Damaged;
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The downloaded file failed verification. It will be downloaded again.")
+    }
+}
+impl std::error::Error for Damaged {}
+fn refused(status: reqwest::StatusCode) -> anyhow::Error {
+    let message = format!("Download service returned HTTP {}.", status.as_u16());
+    if status.is_server_error() { Interrupted(message).into() } else { anyhow::Error::msg(message) }
+}
+async fn length(path: &Path) -> u64 {
+    tokio::fs::symlink_metadata(path).await.map_or(0, |info| info.len())
+}
+
+/// Downloads to `path`, continuing what is already there. The file only ever grows at its end, so its length is
+/// always how much of the download is done.
 pub async fn download(
     client: &reqwest::Client,
     part: &Package,
@@ -64,28 +121,484 @@ pub async fn download(
     base: u64,
     total: u64,
 ) -> Result<()> {
+    attempts(client, part, path, limit, control, progress, phase, base, total, connections(limit), FIRST_PATIENCE).await
+}
+fn connections(limit: Option<u64>) -> usize {
+    // Below this much per connection a limit gains nothing from another one.
+    limit.filter(|n| *n > 0).map_or(CONNECTIONS, |n| (n / (512 * 1024)).clamp(1, CONNECTIONS as u64) as usize)
+}
+/// Like `download`, over one connection and without waiting for the internet: for a file that is read while it arrives.
+pub async fn download_in_order(
+    client: &reqwest::Client,
+    part: &Package,
+    path: &Path,
+    limit: Option<u64>,
+    control: &Arc<Control>,
+    progress: &Progress,
+    phase: &str,
+    base: u64,
+    total: u64,
+) -> Result<()> {
+    attempts(client, part, path, limit, control, progress, phase, base, total, 1, Duration::ZERO).await
+}
+async fn attempts(
+    client: &reqwest::Client,
+    part: &Package,
+    path: &Path,
+    limit: Option<u64>,
+    control: &Arc<Control>,
+    progress: &Progress,
+    phase: &str,
+    base: u64,
+    total: u64,
+    mut connections: usize,
+    mut patience: Duration,
+) -> Result<()> {
     validate_url(&part.url)?;
     if part.md5.len() != 32 || hex::decode(&part.md5).is_err() {
         bail!("The update service returned invalid package information.")
     }
-    for attempt in 0..4 {
+    // All but `damaged` count since the file last grew, so interruptions do not add up over a long download.
+    let (mut attempt, mut objections, mut damaged) = (0, 0, 0);
+    let mut offline: Option<Instant> = None;
+    loop {
         control.check()?;
-        let result = download_once(
-            client, part, path, limit, control, progress, phase, base, total,
-        )
-        .await;
+        let before = length(path).await;
+        // After two failures the download goes on plainly, in case the server objects to several connections.
+        let mut result = if connections > 1 && objections < 2 {
+            download_blocks(client, part, path, limit, control, progress, phase, base, total, connections).await
+        } else {
+            download_once(client, part, path, limit, control, progress, phase, base, total).await
+        };
+        if connections > 1 && result.as_ref().is_err_and(|error| error.is::<RangeIgnored>()) {
+            connections = 1;
+            result = download_once(client, part, path, limit, control, progress, phase, base, total).await;
+        }
         match result {
             Ok(()) => return Ok(()),
             Err(error) if error.is::<Paused>() => return Err(error),
             Err(error) => {
-                if attempt == 3 || error.downcast_ref::<std::io::Error>().is_some() {
-                    return Err(error.context("The download could not finish. Your downloaded data is retained for retry."));
+                if length(path).await > before {
+                    (attempt, objections, offline) = (0, 0, None);
+                    if !patience.is_zero() {
+                        patience = PATIENCE;
+                    }
                 }
-                tokio::select! {_=control.cancelled()=>return Err(Paused.into()),_=tokio::time::sleep(Duration::from_millis(500<<attempt))=>{}}
+                let network = error.downcast_ref::<reqwest::Error>();
+                if !network.is_some_and(reqwest::Error::is_connect) {
+                    objections += 1;
+                }
+                let file = error.downcast_ref::<std::io::Error>();
+                let give_up = if error.is::<Damaged>() || file.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    // Gone right after it was written, usually by an antivirus. Once may be bad luck.
+                    damaged += 1;
+                    damaged == 2
+                } else if let Some(file) = file {
+                    // Another program, often an antivirus scan, may hold the file for a moment. Windows' 225 and 226
+                    // mean that an antivirus blocked it for good.
+                    attempt == 5
+                        || matches!(file.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::FileTooLarge)
+                        || (cfg!(windows) && matches!(file.raw_os_error(), Some(225 | 226)))
+                } else if network.is_some() || error.is::<Interrupted>() {
+                    attempt >= 3 && offline.get_or_insert_with(Instant::now).elapsed() >= patience
+                } else {
+                    attempt == 3
+                };
+                if give_up {
+                    // The cause goes into the message: the log and the UI only show the outermost context.
+                    let message = format!("The download could not finish: {error:#}. Your downloaded data is retained for retry.");
+                    return Err(error.context(message));
+                }
+                if network.is_some() || error.is::<Interrupted>() {
+                    progress("reconnecting", base + length(path).await.min(part.size), total);
+                }
+                tokio::select! {_=control.cancelled()=>return Err(Paused.into()),_=tokio::time::sleep(Duration::from_millis(500<<attempt.min(4)))=>{}}
+                attempt += 1;
             }
         }
     }
-    unreachable!()
+}
+/// Where to continue the download. A file of full length still has to be verified.
+async fn resume_offset(part: &Package, path: &Path) -> Result<u64> {
+    let mut offset = match tokio::fs::symlink_metadata(path).await {
+        Ok(info) => {
+            if !info.is_file() || crate::paths::linked(&info) {
+                bail!("The download cache contains an unsafe file.")
+            }
+            info.len()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if offset > part.size {
+        tokio::fs::remove_file(path).await?;
+        offset = 0;
+    }
+    if offset > 0 && offset < part.size {
+        let path = path.to_path_buf();
+        offset = tokio::task::spawn_blocking(move || trim_lost_tail(&path, offset)).await??;
+    }
+    Ok(offset)
+}
+/// After a power cut the end of a file can read as zeros although its length was already saved. Kept, they would only
+/// show when the whole part is checked, and all of it would be downloaded again. Packages have no such zeros themselves;
+/// if one did, only those would be fetched again.
+fn trim_lost_tail(path: &Path, length: u64) -> Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PAGE: u64 = 4096;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; 256 * PAGE as usize];
+    let mut end = length;
+    let mut kept = None;
+    while end > 0 && kept.is_none() {
+        // The last page alone settles it for a healthy file.
+        let size = if end == length { PAGE } else { buffer.len() as u64 }.min(end);
+        let chunk = &mut buffer[..size as usize];
+        file.seek(SeekFrom::Start(end - size))?;
+        file.read_exact(chunk)?;
+        kept = chunk.iter().rposition(|byte| *byte != 0).map(|last| end - size + last as u64 + 1);
+        end -= size;
+    }
+    let kept = kept.unwrap_or(0);
+    if length - kept < PAGE {
+        return Ok(length);
+    }
+    std::fs::OpenOptions::new().write(true).open(path)?.set_len(kept)?;
+    Ok(kept)
+}
+async fn correct(part: &Package, path: &Path) -> Result<bool> {
+    Ok(checked_md5(path.to_path_buf()).await?.eq_ignore_ascii_case(&part.md5))
+}
+async fn verify_download(client: &reqwest::Client, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<()> {
+    if correct(part, path).await? || (mend(client, part, path, control, connections).await? && correct(part, path).await?) {
+        let _ = tokio::fs::remove_file(ledger_path(path)).await;
+        return Ok(());
+    }
+    let _ = tokio::fs::remove_file(ledger_path(path)).await;
+    tokio::fs::remove_file(path).await?;
+    Err(Damaged.into())
+}
+
+fn ledger_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".blocks");
+    name.into()
+}
+/// The hash of every block as it arrived, kept next to the download. The server only publishes a hash of the whole
+/// part; with these a file that was damaged on the player's disk can be mended without downloading all of it again.
+/// It is a help, not a requirement: without it, or without some of it, more is downloaded.
+struct Ledger {
+    file: Option<std::fs::File>,
+    start: u64,
+    length: u64,
+    hash: Md5,
+}
+impl Ledger {
+    fn open(path: &Path, offset: u64) -> Self {
+        let path = ledger_path(path);
+        let safe = std::fs::symlink_metadata(&path).map_or(true, |info| info.is_file() && !crate::paths::linked(&info));
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true);
+        if offset == 0 { options.write(true).truncate(true) } else { options.append(true) };
+        Self { file: safe.then(|| options.open(path).ok()).flatten(), start: offset, length: 0, hash: Md5::new() }
+    }
+    fn add(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let (now, rest) = data.split_at(data.len().min((BLOCK - self.length) as usize));
+            self.hash.update(now);
+            self.length += now.len() as u64;
+            if self.length == BLOCK {
+                self.note();
+            }
+            data = rest;
+        }
+    }
+    fn note(&mut self) {
+        use std::io::Write;
+        let hash = hex::encode(self.hash.finalize_reset());
+        if let Some(file) = &mut self.file {
+            // The line break first ends a line that a power cut left unfinished.
+            let _ = file.write_all(format!("\n{} {} {hash}", self.start, self.length).as_bytes());
+        }
+        self.start += self.length;
+        self.length = 0;
+    }
+}
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        if self.length > 0 {
+            self.note();
+        }
+    }
+}
+/// The parts of the file that are not known to be as they arrived.
+fn damaged_ranges(path: &Path, size: u64) -> Result<Vec<(u64, u64)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut text = Vec::new();
+    match std::fs::File::open(ledger_path(path)) {
+        Ok(file) => file.take(16 * 1024 * 1024).read_to_end(&mut text)?,
+        Err(_) => return Ok(vec![(0, size)]),
+    };
+    let mut noted: Vec<(u64, u64, &str)> = std::str::from_utf8(&text)
+        .unwrap_or("")
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let (start, length) = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+            (length <= BLOCK && size.checked_sub(length)? >= start).then_some((start, length, words.next()?))
+        })
+        .collect();
+    noted.sort_unstable();
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = Vec::new();
+    let mut ranges = Vec::new();
+    let mut good = 0;
+    for (start, length, hash) in noted {
+        buffer.resize(length as usize, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer)?;
+        if hex::encode(Md5::digest(&buffer)) == hash {
+            if start > good {
+                ranges.push((good, start));
+            }
+            good = good.max(start + length);
+        }
+    }
+    if good < size {
+        ranges.push((good, size));
+    }
+    Ok(ranges)
+}
+/// Downloads only what was damaged after it arrived. False when that is not known or everything is.
+async fn mend(client: &reqwest::Client, part: &Package, path: &Path, control: &Arc<Control>, connections: usize) -> Result<bool> {
+    use tokio::io::AsyncSeekExt;
+    let (file, size) = (path.to_path_buf(), part.size);
+    let ranges = tokio::task::spawn_blocking(move || damaged_ranges(&file, size)).await??;
+    if ranges.is_empty() || ranges == [(0, size)] {
+        return Ok(false);
+    }
+    let blocks = Blocks::new(client, part, None);
+    let pieces = ranges.into_iter().flat_map(|(start, end)| {
+        (start..end).step_by(BLOCK as usize).map(move |start| (start, BLOCK.min(end - start)))
+    });
+    let mut arriving = futures_util::stream::iter(pieces)
+        .map(|(start, length)| {
+            let blocks = &blocks;
+            async move { (start, blocks.fetch(start, length).await) }
+        })
+        .buffer_unordered(connections);
+    let mut file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
+    loop {
+        let piece = tokio::select! { _ = control.cancelled() => return Err(Paused.into()), piece = arriving.next() => piece };
+        match piece {
+            None => break,
+            Some((_, Err(error))) if error.is::<RangeIgnored>() => return Ok(false),
+            Some((start, data)) => {
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+                file.write_all(&data?.0).await?;
+                file.flush().await?;
+            }
+        }
+    }
+    Ok(true)
+}
+/// Bytes of unfinished blocks, for the progress display. A block that is given up takes its bytes back.
+struct Received {
+    all: Arc<AtomicU64>,
+    here: u64,
+}
+impl Drop for Received {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.here, Ordering::Relaxed);
+    }
+}
+/// The speed limit, shared by all connections.
+struct Pace {
+    limit: Option<u64>,
+    started: Instant,
+    bytes: AtomicU64,
+}
+impl Pace {
+    async fn after(&self, bytes: u64) {
+        let bytes = self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if let Some(limit) = self.limit.filter(|n| *n > 0) {
+            let due = Duration::from_secs_f64(bytes as f64 / limit as f64);
+            if let Some(wait) = due.checked_sub(self.started.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+struct Blocks {
+    client: reqwest::Client,
+    url: String,
+    size: u64,
+    pace: Pace,
+    received: Arc<AtomicU64>,
+}
+impl Blocks {
+    fn new(client: &reqwest::Client, part: &Package, limit: Option<u64>) -> Self {
+        Self {
+            client: client.clone(),
+            url: part.url.clone(),
+            size: part.size,
+            pace: Pace { limit, started: Instant::now(), bytes: AtomicU64::new(0) },
+            received: Arc::default(),
+        }
+    }
+    fn length(&self, start: u64) -> u64 {
+        BLOCK.min(self.size - start)
+    }
+    async fn fetch(&self, start: u64, length: u64) -> Result<(Vec<u8>, Received)> {
+        let mut attempt = 0;
+        loop {
+            match self.fetch_once(start, length).await {
+                Err(_) if attempt < 3 => tokio::time::sleep(Duration::from_millis(500 << attempt)).await,
+                result => return result,
+            }
+            attempt += 1;
+        }
+    }
+    async fn fetch_once(&self, start: u64, length: u64) -> Result<(Vec<u8>, Received)> {
+        let range = format!("{start}-{}", start + length - 1);
+        let response = self
+            .client
+            .get(&self.url)
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={range}"))
+            .send()
+            .await?;
+        validate_url(response.url().as_str())?;
+        let status = response.status();
+        if status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(RangeIgnored(status.as_u16()).into());
+        }
+        if !status.is_success() {
+            return Err(refused(status));
+        }
+        let expected = format!("bytes {range}/{}", self.size);
+        if response.headers().get("content-range").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+            bail!("The server returned an invalid resumed download.")
+        }
+        let mut data = Vec::with_capacity(length as usize);
+        let mut received = Received { all: self.received.clone(), here: 0 };
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .map_err(|_| Interrupted("The download stopped responding.".into()))?
+        {
+            let chunk = chunk?;
+            if (data.len() + chunk.len()) as u64 > length {
+                bail!("The server sent more data than expected.")
+            }
+            data.extend_from_slice(&chunk);
+            received.here += chunk.len() as u64;
+            received.all.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            self.pace.after(chunk.len() as u64).await;
+        }
+        if data.len() as u64 != length {
+            return Err(Interrupted("The download ended before the file was complete.".into()).into())
+        }
+        Ok((data, received))
+    }
+}
+/// A block that is being fetched, possibly by two requests at once.
+struct Running {
+    since: Instant,
+    left: usize,
+    requests: Vec<AbortHandle>,
+}
+async fn download_blocks(
+    client: &reqwest::Client,
+    part: &Package,
+    path: &Path,
+    limit: Option<u64>,
+    control: &Arc<Control>,
+    progress: &Progress,
+    phase: &str,
+    base: u64,
+    total: u64,
+    connections: usize,
+) -> Result<()> {
+    if part.size < 2 * BLOCK {
+        return download_once(client, part, path, limit, control, progress, phase, base, total).await;
+    }
+    let mut written = resume_offset(part, path).await?;
+    super::space::ensure_available(path, part.size - written)?;
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await?;
+    let mut ledger = Ledger::open(path, written);
+    let blocks = Arc::new(Blocks::new(client, part, limit));
+    // Dropping the set, on a pause or an error, ends every request.
+    let mut requests = JoinSet::new();
+    let mut running: HashMap<u64, Running> = HashMap::new();
+    let mut waiting: BTreeMap<u64, (Vec<u8>, Received)> = BTreeMap::new();
+    let mut next = written;
+    let first = written;
+    let mut shown = written;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while written < part.size {
+        let request = |requests: &mut JoinSet<_>, start| {
+            let blocks = blocks.clone();
+            requests.spawn(async move { (start, blocks.fetch(start, blocks.length(start)).await) })
+        };
+        while requests.len() < connections && next < part.size && next < written + WINDOW {
+            let handle = request(&mut requests, next);
+            running.insert(next, Running { since: Instant::now(), left: 1, requests: vec![handle] });
+            next += blocks.length(next);
+        }
+        if requests.len() < connections && limit.is_none_or(|n| n == 0) {
+            if let Some(first) = running.get_mut(&written) {
+                if first.requests.len() == 1 && first.since.elapsed() > SLOW_BLOCK {
+                    first.requests.push(request(&mut requests, written));
+                    first.left += 1;
+                }
+            }
+        }
+        tokio::select! {
+            _ = control.cancelled() => return Err(Paused.into()),
+            _ = tick.tick() => {
+                let now = written + blocks.received.load(Ordering::Relaxed);
+                shown = shown.max(now.min(part.size));
+                if shown > first {
+                    progress(phase, base + shown, total);
+                }
+            }
+            Some(done) = requests.join_next() => {
+                let (start, result) = match done {
+                    Ok(done) => done,
+                    Err(error) if error.is_cancelled() => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                // Without an entry the other request for this block was first.
+                let Some(block) = running.get_mut(&start) else { continue };
+                match result {
+                    Ok(block) => {
+                        for other in running.remove(&start).unwrap().requests {
+                            other.abort();
+                        }
+                        waiting.insert(start, block);
+                    }
+                    Err(error) => {
+                        block.left -= 1;
+                        if block.left == 0 {
+                            return Err(error);
+                        }
+                    }
+                }
+                while let Some((data, received)) = waiting.remove(&written) {
+                    file.write_all(&data).await?;
+                    file.flush().await?;
+                    ledger.add(&data);
+                    written += data.len() as u64;
+                    drop(received);
+                }
+            }
+        }
+    }
+    drop((file, ledger));
+    progress(phase, base + part.size, total);
+    verify_download(client, part, path, control, connections).await
 }
 async fn download_once(
     client: &reqwest::Client,
@@ -113,27 +626,10 @@ async fn download_once(
         tokio::fs::File::create(path).await?.flush().await?;
         return Ok(());
     }
-    let mut offset = match tokio::fs::symlink_metadata(path).await {
-        Ok(info) => {
-            if !info.is_file() || crate::paths::linked(&info) {
-                bail!("The download cache contains an unsafe file.")
-            }
-            info.len()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e.into()),
-    };
-    if offset == part.size
-        && checked_md5(path.to_path_buf())
-            .await?
-            .eq_ignore_ascii_case(&part.md5)
-    {
+    let mut offset = resume_offset(part, path).await?;
+    if offset == part.size {
         progress(phase, base + part.size, total);
-        return Ok(());
-    }
-    if offset >= part.size {
-        tokio::fs::remove_file(path).await?;
-        offset = 0;
+        return verify_download(client, part, path, control, 1).await;
     }
     super::space::ensure_available(path, part.size.saturating_sub(offset))?;
     let mut request = client.get(&part.url).header("Accept-Encoding", "identity");
@@ -159,12 +655,13 @@ async fn download_once(
             bail!("The server returned an invalid resumed download.")
         }
     } else if response.status().is_success() {
-        offset = 0;
+        if offset > 0 {
+            // The server (or a proxy on the way) ignored the Range header. Truncating here would silently throw
+            // away what was already downloaded; keep it and let the caller retry, usually over another route.
+            return Err(RangeIgnored(response.status().as_u16()).into());
+        }
     } else {
-        bail!(
-            "Download service returned HTTP {}.",
-            response.status().as_u16()
-        )
+        return Err(refused(response.status()));
     }
     if response
         .content_length()
@@ -180,11 +677,12 @@ async fn download_once(
         .append(offset > 0)
         .open(path)
         .await?;
+    let mut ledger = Ledger::open(path, offset);
     let started = Instant::now();
     let initial = offset;
     let mut stream = response.bytes_stream();
     loop {
-        let chunk = tokio::select! {_=control.cancelled()=>{file.flush().await?;return Err(Paused.into())},next=tokio::time::timeout(Duration::from_secs(30),stream.next())=>next.context("The download stopped responding.")?};
+        let chunk = tokio::select! {_=control.cancelled()=>{file.flush().await?;return Err(Paused.into())},next=tokio::time::timeout(Duration::from_secs(30),stream.next())=>next.map_err(|_| Interrupted("The download stopped responding.".into()))?};
         let Some(chunk) = chunk else { break };
         let chunk = chunk?;
         offset = offset
@@ -194,6 +692,7 @@ async fn download_once(
             bail!("The server sent more data than expected.")
         }
         file.write_all(&chunk).await?;
+        ledger.add(&chunk);
         progress(phase, base + offset, total);
         if let Some(limit) = limit.filter(|n| *n > 0) {
             let expected = Duration::from_secs_f64((offset - initial) as f64 / limit as f64);
@@ -203,18 +702,11 @@ async fn download_once(
         }
     }
     file.flush().await?;
-    drop(file);
+    drop((file, ledger));
     if offset != part.size {
-        bail!("The download ended before the file was complete.")
+        return Err(Interrupted("The download ended before the file was complete.".into()).into())
     }
-    if !checked_md5(path.to_path_buf())
-        .await?
-        .eq_ignore_ascii_case(&part.md5)
-    {
-        tokio::fs::remove_file(path).await?;
-        bail!("The downloaded file failed verification. It will be downloaded again.")
-    }
-    Ok(())
+    verify_download(client, part, path, control, 1).await
 }
 pub async fn parts(
     client: &reqwest::Client,
@@ -240,8 +732,10 @@ pub async fn parts(
         if part.md5.len() != 32 || !part.md5.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("Invalid package hash.")
         }
-        download(
-            client, part, &path, limit, control, progress, phase, base, total,
+        attempts(
+            client, part, &path, limit, control, progress, phase, base, total, connections(limit),
+            // Between two parts the connection is known to work.
+            if base > 0 { PATIENCE } else { FIRST_PATIENCE },
         )
         .await?;
         base += part.size;

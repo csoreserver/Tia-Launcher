@@ -20,3 +20,24 @@ fn installation_budget_accounts_for_existing_files_and_partial_downloads() {
  std::fs::write(root.path().join("client"),[0;12]).unwrap();
  assert_eq!(space::installation_budget(root.path(),&[target],&[package]).unwrap(),26);
 }
+
+// Windows' GetDiskFreeSpaceExW only accepts a directory: given the path of an existing file (a half-downloaded part
+// after a pause) it fails with ERROR_DIRECTORY, "The directory name is invalid" (os error 267), so a resume could
+// never start. The volume must always be asked about a directory.
+#[test]
+fn the_free_space_query_always_targets_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let parts = root.path().join(".csore_download_tmp/parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let partial = parts.join("part-0123456789abcdef0123456789abcdef");
+    std::fs::write(&partial, [0; 4]).unwrap();
+
+    assert_eq!(space::volume_directory(&partial).unwrap(), parts, "an existing file is asked through its folder");
+    assert_eq!(space::volume_directory(&parts).unwrap(), parts, "a folder stays itself");
+    assert_eq!(space::volume_directory(&parts.join("missing-part")).unwrap(), parts, "a part not created yet uses its folder");
+    assert_eq!(space::volume_directory(&root.path().join("a/b/c.bin")).unwrap(), root.path(), "the nearest folder that exists");
+    assert_eq!(space::volume_directory(&partial.join("below-a-file")).unwrap(), parts, "a path below a file never picks the file");
+    // The public checks accept a partial file's path too.
+    assert!(space::available(&partial).unwrap() > 0);
+    assert!(space::ensure_available(&partial, 1).is_ok());
+}
