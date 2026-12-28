@@ -1,6 +1,6 @@
 [package]
 name = "tia-launcher"
-version = "2.3.7"
+version = "2.3.8"
 edition = "2024"
 rust-version = "1.90"
 default-run = "tia-launcher"
